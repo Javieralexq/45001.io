@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Ficha de Evaluación de Salud Ocupacional</title>
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Google Fonts: Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <!-- Firebase SDKs -->
+    <script type="module">
+        // Importaciones de Firebase (necesarias para la lógica de guardado)
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+        import { getFirestore, collection, addDoc, serverTimestamp, enableIndexedDbPersistence, setLogLevel } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+        
+        // Configuración Global (Provista por el entorno o por defecto)
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = JSON.parse(typeof __firebase_config !== 'undefined' ? __firebase_config : '{}');
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let db;
+        let auth;
+        let userId = null;
+
+        // Inicialización de Firebase
+        async function initializeFirebase() {
+            try {
+                if (Object.keys(firebaseConfig).length === 0) {
+                    // Si no hay configuración de Firebase (ej. en un entorno local), muestra un mensaje y permite ver el formulario.
+                    console.warn("Configuración de Firebase no disponible. La funcionalidad de guardado no funcionará.");
+                    document.getElementById('loading-text').textContent = 'Advertencia: El guardado de datos (Firestore) está deshabilitado en este entorno de prueba.';
+                    
+                    // Solo permite la visualización del formulario sin inicializar DB/Auth
+                    document.getElementById('loading').classList.remove('hidden');
+                    document.getElementById('loading').classList.add('bg-yellow-100', 'border-yellow-400');
+                    setTimeout(() => {
+                        document.getElementById('loading').classList.add('hidden');
+                        document.getElementById('form-container').classList.remove('hidden');
+                    }, 1500);
+
+                    // Devolvemos el control para que el formulario se muestre
+                    return; 
+                }
+
+                const app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+                
+                await enableIndexedDbPersistence(db).catch((err) => {
+                    console.warn("La persistencia offline no se pudo habilitar: ", err.code);
+                });
+                
+                await handleAuth();
+
+                setLogLevel('debug');
+                
+                document.getElementById('loading').classList.add('hidden');
+                document.getElementById('form-container').classList.remove('hidden');
+
+            } catch (error) {
+                console.error("Error al inicializar Firebase o autenticar:", error);
+                document.getElementById('loading-text').textContent = 'Error grave al cargar el formulario. Detalle: ' + error.message;
+                document.getElementById('loading').classList.remove('hidden');
+                document.getElementById('form-container').classList.add('hidden');
+            }
+        }
+
+        async function handleAuth() {
+            if (initialAuthToken) {
+                await signInWithCustomToken(auth, initialAuthToken);
+            } else {
+                await signInAnonymously(auth);
+            }
+            userId = auth.currentUser?.uid || crypto.randomUUID();
+            console.log("Usuario autenticado. ID:", userId);
+        }
+
+        window.initializeApp = initializeFirebase;
+        window.saveEvaluation = async function() {
+            const form = document.getElementById('evaluationForm');
+            const data = {};
+            const errors = [];
+            
+            // Si la base de datos no está inicializada, avisar y detener.
+            if (!db) {
+                showModal('Advertencia', 'La funcionalidad de guardado está deshabilitada. No se encontró la configuración de Firebase.', 'warning');
+                return;
+            }
+
+            // --- Lógica de Recolección de Datos (sin cambios) ---
+            // 1. Recolección de Datos de Auditoría
+            data['contratista'] = form['contratista'].value;
+            data['participantes_contratista'] = form['participantes_contratista'].value;
+            data['areas_nexa'] = form['areas_nexa'].value;
+            data['gestor_contrato'] = form['gestor_contrato'].value;
+            data['participantes_nexa'] = form['participantes_nexa'].value;
+            data['fecha_auditoria'] = form['fecha_auditoria'].value;
+            data['hora_auditoria'] = form['hora_auditoria'].value;
+            data['tipo_auditoria'] = form['tipo_auditoria'].value;
+            
+            // Validación básica de campos requeridos de la Sección 1
+            if (!data['contratista']) errors.push('La Empresa Contratista es requerida.');
+            if (!data['fecha_auditoria']) errors.push('La Fecha de Auditoría es requerida.');
+
+            // 2. Recolección de Respuestas de Evaluación y Comentarios
+            data['evaluacion_respuestas'] = {};
+            data['evaluacion_comentarios'] = {};
+
+            const questions = document.querySelectorAll('input[name^="pregunta_"]');
+            const sections = document.querySelectorAll('.section-item');
+
+            sections.forEach((section, sIndex) => {
+                const sectionId = section.getAttribute('data-section-id');
+                const sectionTitle = section.getAttribute('data-section-title');
+                
+                // Comentarios de la sección
+                const commentInput = form[`comentarios_${sectionId}`];
+                if (commentInput) {
+                    data['evaluacion_comentarios'][sectionTitle] = commentInput.value;
+                }
+
+                // Respuestas a las preguntas
+                data['evaluacion_respuestas'][sectionTitle] = {};
+                
+                section.querySelectorAll('.question-item').forEach((qDiv, qIndex) => {
+                    const questionId = qDiv.getAttribute('data-question-id');
+                    const questionText = qDiv.getAttribute('data-question-text');
+                    const radioGroupName = `pregunta_${sectionId}_${questionId}`;
+                    
+                    // Verificar si se ha seleccionado una respuesta para el grupo de radio
+                    const selectedElement = form.elements[radioGroupName];
+                    const selected = selectedElement ? selectedElement.value : '';
+
+                    if (!selected) {
+                        errors.push(`Respuesta requerida en la sección ${sectionTitle}, pregunta ${qIndex + 1}.`);
+                    }
+                    
+                    data['evaluacion_respuestas'][sectionTitle][questionText] = selected;
+                });
+            });
+
+            // 3. Recolección de Cierre de Auditoría
+            data['comentarios_finales'] = form['comentarios_finales'].value;
+            data['firma_auditor'] = form['firma_auditor'].value;
+            data['firma_contratista'] = form['firma_contratista'].value;
+
+            if (!data['firma_auditor']) errors.push('La firma del auditor es requerida.');
+            if (!data['firma_contratista']) errors.push('La firma del representante contratista es requerida.');
+
+            if (errors.length > 0) {
+                showModal('Error de Validación', 'Por favor, completa todos los campos requeridos y obligatorios:\n\n' + errors.join('\n'), 'error');
+                return;
+            }
+
+            try {
+                document.getElementById('saveButton').disabled = true;
+                document.getElementById('saveButton').textContent = 'Guardando...';
+
+                // Usamos la colección pública para que los datos puedan ser compartidos/vistos por otros gestores si fuera necesario
+                const path = `artifacts/${appId}/public/data/evaluaciones_salud_ocupacional`;
+                const docRef = await addDoc(collection(db, path), {
+                    ...data,
+                    timestamp: serverTimestamp(),
+                    userId: userId,
+                    appId: appId
+                });
+
+                showModal('¡Evaluación Guardada!', 'El formulario ha sido guardado exitosamente. ID de Documento: ' + docRef.id, 'success');
+                form.reset(); // Limpia el formulario después de guardar
+
+            } catch (e) {
+                console.error("Error al añadir documento: ", e);
+                showModal('Error al Guardar', 'Hubo un error al guardar los datos. Revisa la consola para más detalles. Si estás en un entorno local, verifica tu conexión a Firebase.', 'error');
+            } finally {
+                document.getElementById('saveButton').disabled = false;
+                document.getElementById('saveButton').textContent = 'Guardar Evaluación';
+            }
+        };
+
+
+        // Funcionalidad de Modal
+        function showModal(title, message, type) {
+            const modal = document.getElementById('customModal');
+            const modalTitle = document.getElementById('modalTitle');
+            const modalMessage = document.getElementById('modalMessage');
+            const modalHeader = document.getElementById('modalHeader');
+            
+            modalTitle.textContent = title;
+            modalMessage.textContent = message;
+
+            // Clases de estilo para el encabezado
+            if (type === 'success') {
+                modalHeader.className = 'p-4 rounded-t-lg bg-green-500 text-white font-bold';
+            } else if (type === 'error') {
+                modalHeader.className = 'p-4 rounded-t-lg bg-red-500 text-white font-bold';
+            } else {
+                modalHeader.className = 'p-4 rounded-t-lg bg-indigo-600 text-white font-bold';
+            }
+
+            modal.classList.remove('hidden');
+        }
+
+        window.closeModal = function() {
+            document.getElementById('customModal').classList.add('hidden');
+        };
+        
+    </script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #f4f7f9;
+        }
+        .section-header {
+            border-left: 5px solid #1f2937; /* Gris oscuro para las secciones */
+        }
+        .question-label {
+            cursor: pointer;
+            transition: all 0.2s;
+        }
+        .question-label:hover {
+            background-color: #e5e7eb;
+        }
+        /* Estilo para los botones de radio que se ven como fichas */
+        input[type="radio"]:checked + .question-label {
+            background-color: #10b981; /* Verde brillante cuando está seleccionado */
+            color: white;
+            border-color: #059669;
+            box-shadow: 0 4px 6px -1px rgba(16, 185, 129, 0.4), 0 2px 4px -2px rgba(16, 185, 129, 0.4);
+        }
+    </style>
+</head>
+<body class="p-4 md:p-8" onload="initializeApp()">
+
+    <div id="loading" class="text-center p-8 bg-white shadow-xl rounded-xl max-w-lg mx-auto mt-10">
+        <div class="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600 mx-auto mb-4"></div>
+        <p id="loading-text" class="text-gray-700 font-semibold">Cargando la base de datos y autenticando...</p>
+    </div>
+
+    <div id="form-container" class="hidden">
+        <header class="text-center mb-8">
+            <h1 class="text-3xl md:text-4xl font-extrabold text-gray-800">Ficha de Evaluación de Salud Ocupacional</h1>
+            <p class="text-lg text-gray-500 mt-2">Auditoría a Contratistas - NEXA</p>
+        </header>
+
+        <form id="evaluationForm" onsubmit="event.preventDefault(); saveEvaluation();" class="max-w-4xl mx-auto space-y-8 bg-white p-6 md:p-10 shadow-2xl rounded-xl">
+            
+            <!-- Estructura de evaluación (misma que la del Apps Script original) -->
+            <script>
+                const ESTRUCTURA_EVALUACION = [
+                    { titulo: "1. Servicio Médico Ocupacional", preguntas: ["¿El contratista cuenta con médico ocupacional?"] },
+                    { titulo: "2. Plan Anual de Salud Ocupacional", preguntas: ["¿El contratista cuenta con un plan de salud ocupacional para sus trabajadores en NEXA, aprobado?", "¿Se menciona en el plan de salud ocupacional del contratista, los factores de riesgos ocupacionales identificados durante la realización de actividades en NEXA?", "¿Cuenta con el informe de las actividades efectuadas durante el año anterior, en relación al Plan Anual de Salud Ocupacional aprobado por NEXA?"] },
+                    { titulo: "3. Programa Anual de Salud Ocupacional", preguntas: ["¿El Programa anual de Salud Ocupacional del contratista, contiene el número de monitoreos que se realizará, según el análisis de riesgo en el ambiente de trabajo de cada labor y considerando los agentes físicos, químicos, biológicos, disergonómicos y otros a los que el trabajador está expuesto?"] },
+                    { titulo: "4. Exámenes Médico Ocupacionales", preguntas: ["¿El contratista cuenta con el registro de los Exámenes Médicos Ocupacionales (EMOs) de cada trabajador?", "¿Se cumple con la periodicidad de los EMOs: pre-empleo, periódicos (anual) y de retiro?"] },
+                    { titulo: "5. Vigilancia Médico Ocupacional", preguntas: ["¿El contratista cuenta con un Programa de Vigilancia de la Salud de sus trabajadores según los riesgos de la actividad?", "¿Se cuenta con el Informe de los resultados del Programa de Vigilancia de la Salud?", "¿Se cuenta con un listado de trabajadores con vigilancia especial (enfermedades crónicas, seguimiento de EMO)?"] },
+                    { titulo: "6. Capacitaciones de Salud Ocupacional", preguntas: ["¿Se cuenta con un Programa Anual de Capacitación en Salud Ocupacional?", "¿Se cuenta con registros de las capacitaciones realizadas en Salud Ocupacional?"] },
+                    { titulo: "7. Estándares de Seguridad y Salud en el Trabajo", preguntas: ["¿Se cuenta con el Estándar de Bioseguridad y COVID-19 (lavado de manos, ventilación, uso de mascarillas)?", "¿Se cuenta con la Matriz de Identificación de Peligros, Evaluación de Riesgos y Control (IPERC) de las actividades a realizar en NEXA?", "¿Se cuenta con los Procedimientos Escritos de Trabajo Seguro (PETS) de las actividades a realizar en NEXA?"] },
+                    { titulo: "8. Protocolo de Bioseguridad COVID-19", preguntas: ["¿Se realizan controles periódicos de salud a sus trabajadores (ej. vacunación, temperatura, seguimiento a casos)?", "¿Se cuenta con la lista de chequeo (check list) de la desinfección de las herramientas, equipos de trabajo, vehículos y áreas de trabajo?"] },
+                    { titulo: "9. Documentación y Registros", preguntas: ["¿Se cuenta con el Acta de Conformación del Comité/Supervisor de Seguridad y Salud en el Trabajo vigente?", "¿Se cuenta con el Libro de Actas del Comité/Supervisor de Seguridad y Salud en el Trabajo?", "¿Se cuenta con el Reglamento Interno de Seguridad y Salud en el Trabajo (RISST)?"] },
+                    { titulo: "10. Indicadores de Salud Ocupacional", preguntas: ["¿Cuenta con los indicadores de la tasa de frecuencia de ausentismo laboral?", "¿Cuenta con los indicadores de la tasa de severidad de ausentismo laboral?", "¿Cuenta con los indicadores de la tasa de prevalencia de enfermedades ocupacionales?", "¿Cuenta con los indicadores de la tasa de incidencia de enfermedades ocupacionales?"] },
+                    { titulo: "11. Elementos de Protección Personal (EPP)", preguntas: ["¿Se han identificado en la planilla de riesgos (IPERC) las necesidades del EPP de acuerdo a los factores de riesgo existentes?", "¿Se ha proporcionado a sus trabajadores equipos de protección personal adecuados, según el tipo de trabajo y riesgos específicos presentes en el desempeño de sus funciones?", "¿Se cuenta con las especificaciones técnicas de los EPP?", "¿Se cuenta con los certificados de prueba de los EPP?", "¿Se lleva un registro de la entrega de los EPP a los trabajadores?", "¿Se lleva un control de la inspección, estado y uso de los EPP?", "¿Los EPP están acordes con los riesgos existentes en la realización de la actividad?", "¿Se evalua como ultima medida de control a los EPP?"] },
+                    { titulo: "12. Participación de Actividades de Salud NEXA CJM", preguntas: ["¿Los trabajadores participan en las actividades que organiza en área de Salud Ocupacional de NEXA CJM?"] }
+                ];
+                const OPCIONES_EVALUACION = [
+                    "Cumple (1.0)", "Cumple parcialmente (0.5)", "No cumple (0.0)", "No aplica (N/A)"
+                ];
+
+                document.addEventListener('DOMContentLoaded', () => {
+                    const questionsContainer = document.getElementById('questions-container');
+                    
+                    // --- SECCIÓN 1: Datos de la Auditoría ---
+                    let section1Html = `
+                        <div class="bg-indigo-50 p-6 rounded-lg shadow-inner mb-8">
+                            <h2 class="text-2xl font-bold text-indigo-800 border-b pb-2 mb-4">SECCIÓN 1: Datos de la Auditoría</h2>
+                            
+                            <div class="space-y-4">
+                                ${['EMPRESA CONTRATISTA', 'Nombre de los participantes por empresa Contratista', 'Áreas de Nexa donde laboran', 'Gestor de contrato', 'Nombre de los participantes por NEXA'].map(title => `
+                                    <div>
+                                        <label for="${title.toLowerCase().replace(/[^a-z0-9]/g, '_')}" class="block text-sm font-medium text-gray-700">${title}:<span class="text-red-500">*</span></label>
+                                        <input type="text" name="${title.toLowerCase().replace(/[^a-z0-9]/g, '_')}" id="${title.toLowerCase().replace(/[^a-z0-9]/g, '_')}" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border">
+                                    </div>
+                                `).join('')}
+
+                                <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                    <div>
+                                        <label for="fecha_auditoria" class="block text-sm font-medium text-gray-700">Fecha de auditoría:<span class="text-red-500">*</span></label>
+                                        <input type="date" name="fecha_auditoria" id="fecha_auditoria" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border">
+                                    </div>
+                                    <div>
+                                        <label for="hora_auditoria" class="block text-sm font-medium text-gray-700">Hora de auditoría:<span class="text-red-500">*</span></label>
+                                        <input type="time" name="hora_auditoria" id="hora_auditoria" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border">
+                                    </div>
+                                </div>
+                                
+                                <div>
+                                    <label class="block text-sm font-medium text-gray-700">Tipo de auditoría:<span class="text-red-500">*</span></label>
+                                    <div class="mt-2 flex space-x-4">
+                                        <label class="inline-flex items-center">
+                                            <input type="radio" class="form-radio text-indigo-600 focus:ring-indigo-500" name="tipo_auditoria" value="Planeada" required>
+                                            <span class="ml-2 text-gray-700">Planeada</span>
+                                        </label>
+                                        <label class="inline-flex items-center">
+                                            <input type="radio" class="form-radio text-indigo-600 focus:ring-indigo-500" name="tipo_auditoria" value="No planeada">
+                                            <span class="ml-2 text-gray-700">No planeada</span>
+                                        </label>
+                                    </div>
+                                </div>
+
+                            </div>
+                        </div>
+                        <hr class="border-gray-300 my-8"/>
+                        <h2 class="text-2xl font-bold text-gray-800 mb-6">SECCIÓN 2: Ítems de Evaluación</h2>
+                    `;
+                    questionsContainer.insertAdjacentHTML('beforeend', section1Html);
+
+
+                    // --- SECCIÓN 2: Evaluación por Ítems ---
+                    ESTRUCTURA_EVALUACION.forEach((seccion, sIndex) => {
+                        const sectionId = `s${sIndex + 1}`;
+                        let sectionHtml = `
+                            <div class="section-item border border-gray-200 rounded-lg p-5 shadow-md mb-8" data-section-id="${sectionId}" data-section-title="${seccion.titulo}">
+                                <div class="section-header border-l-4 border-indigo-600 pl-4 py-1 mb-6">
+                                    <h3 class="text-xl font-semibold text-gray-700">${seccion.titulo}</h3>
+                                </div>
+                                <div class="space-y-6">
+                        `;
+
+                        seccion.preguntas.forEach((pregunta, qIndex) => {
+                            const questionId = qIndex + 1;
+                            const radioGroupName = `pregunta_${sectionId}_${questionId}`;
+
+                            sectionHtml += `
+                                <div class="question-item p-4 border rounded-md bg-gray-50" data-question-id="${questionId}" data-question-text="${pregunta}">
+                                    <p class="font-medium text-gray-800 mb-3">${sIndex + 1}.${qIndex + 1}. ${pregunta}<span class="text-red-500">*</span></p>
+                                    <div class="flex flex-wrap gap-3">
+                                        ${OPCIONES_EVALUACION.map((opcion, oIndex) => `
+                                            <input type="radio" id="${radioGroupName}_${oIndex}" name="${radioGroupName}" value="${opcion}" class="hidden" required>
+                                            <label for="${radioGroupName}_${oIndex}" class="question-label px-4 py-2 text-sm font-medium border border-gray-300 rounded-full text-gray-600 transition duration-150 ease-in-out hover:shadow-md">
+                                                ${opcion}
+                                            </label>
+                                        `).join('')}
+                                    </div>
+                                </div>
+                            `;
+                        });
+
+                        sectionHtml += `
+                                </div>
+                                <div class="mt-6">
+                                    <label for="comentarios_${sectionId}" class="block text-sm font-medium text-gray-700">Comentarios/Observaciones para la sección: ${seccion.titulo}</label>
+                                    <textarea name="comentarios_${sectionId}" id="comentarios_${sectionId}" rows="3" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border"></textarea>
+                                </div>
+                            </div>
+                        `;
+                        questionsContainer.insertAdjacentHTML('beforeend', sectionHtml);
+                    });
+
+
+                    // --- SECCIÓN 3: Resultados y Cierre ---
+                    let section3Html = `
+                        <div class="bg-indigo-50 p-6 rounded-lg shadow-inner mt-8">
+                            <h2 class="text-2xl font-bold text-indigo-800 border-b pb-2 mb-4">SECCIÓN 3: Resultados de la Auditoría</h2>
+                            
+                            <div class="space-y-4">
+                                <div>
+                                    <label for="comentarios_finales" class="block text-sm font-medium text-gray-700">Comentarios Finales de la Auditoría (Observaciones, hallazgos y compromisos)</label>
+                                    <textarea name="comentarios_finales" id="comentarios_finales" rows="5" class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border"></textarea>
+                                </div>
+
+                                <div>
+                                    <label for="firma_auditor" class="block text-sm font-medium text-gray-700">Firma del auditor (Escribir nombre completo para registro)<span class="text-red-500">*</span></label>
+                                    <input type="text" name="firma_auditor" id="firma_auditor" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border">
+                                </div>
+                                
+                                <div>
+                                    <label for="firma_contratista" class="block text-sm font-medium text-gray-700">Firma del representante de la empresa contratista (Escribir nombre completo para registro)<span class="text-red-500">*</span></label>
+                                    <input type="text" name="firma_contratista" id="firma_contratista" required class="mt-1 block w-full rounded-md border-gray-300 shadow-sm focus:border-indigo-500 focus:ring-indigo-500 p-2 border">
+                                </div>
+                            </div>
+                        </div>
+                    `;
+                    questionsContainer.insertAdjacentHTML('beforeend', section3Html);
+                });
+            </script>
+            
+            <div id="questions-container">
+                <!-- Aquí se insertarán dinámicamente las secciones y preguntas -->
+            </div>
+
+            <div class="text-center pt-6 border-t mt-8">
+                <button type="submit" id="saveButton" class="w-full md:w-auto px-8 py-3 bg-indigo-600 text-white font-semibold rounded-lg shadow-lg hover:bg-indigo-700 transition duration-200 focus:outline-none focus:ring-4 focus:ring-indigo-500 focus:ring-opacity-50">
+                    Guardar Evaluación
+                </button>
+            </div>
+
+        </form>
+    </div>
+
+    <!-- Modal de Confirmación Personalizado (en lugar de alert()) -->
+    <div id="customModal" class="fixed inset-0 z-50 overflow-y-auto hidden" aria-labelledby="modal-title" role="dialog" aria-modal="true">
+        <div class="flex items-center justify-center min-h-screen pt-4 px-4 pb-20 text-center sm:block sm:p-0">
+            <div class="fixed inset-0 bg-gray-500 bg-opacity-75 transition-opacity" aria-hidden="true"></div>
+            <span class="hidden sm:inline-block sm:align-middle sm:h-screen" aria-hidden="true">&#8203;</span>
+            <div class="inline-block align-bottom bg-white rounded-lg text-left overflow-hidden shadow-xl transform transition-all sm:my-8 sm:align-middle sm:max-w-lg sm:w-full">
+                <div id="modalHeader">
+                    <h3 id="modalTitle" class="text-lg leading-6 font-medium"></h3>
+                </div>
+                <div class="bg-white px-4 pt-5 pb-4 sm:p-6 sm:pb-4">
+                    <p id="modalMessage" class="text-sm text-gray-500 whitespace-pre-wrap"></p>
+                </div>
+                <div class="bg-gray-50 px-4 py-3 sm:px-6 sm:flex sm:flex-row-reverse">
+                    <button onclick="closeModal()" type="button" class="w-full inline-flex justify-center rounded-md border border-transparent shadow-sm px-4 py-2 bg-indigo-600 text-base font-medium text-white hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-indigo-500 sm:ml-3 sm:w-auto sm:text-sm">
+                        Cerrar
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>
